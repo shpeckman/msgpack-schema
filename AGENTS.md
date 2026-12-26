@@ -36,7 +36,6 @@ require "msgpack-schema"
 ## Gotchas
 
 - Depends on the fork `shpeckman/msgpack-crystal`. Next to a dependency on `crystal-community/msgpack-crystal`, `shards install` fails with ambiguous sources; select the fork in `shard.override.yml`.
-- `MessagePack::Any == MessagePack::Any` is false in msgpack 1.3.5. Compare `#raw`.
 - `Definitions#schemas` is empty until `#resolve`.
 - Types that contain themselves raise `ArgumentError` without *refs*; use `document`.
 - `MessagePack::Type.msgpack_schema` does not compile (recursive alias). Variables and type arguments of that type work.
