@@ -215,7 +215,7 @@ module MessagePack::Schema
     rescue MessagePack::EofError | IO::EOFError
       parse_error("Unexpected end of input")
     rescue ex : UnpackError | ArgumentError | OverflowError
-      # The last two come from sizes too large to allocate.
+      # The last two are a safeguard against sizes that overflow.
       parse_error("Invalid MessagePack: #{ex.message}")
     end
 
