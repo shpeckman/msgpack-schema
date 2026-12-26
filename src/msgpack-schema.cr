@@ -1,0 +1,6 @@
+require "msgpack"
+require "./msgpack-schema/schema"
+require "./msgpack-schema/definitions"
+require "./msgpack-schema/generator"
+require "./msgpack-schema/validator"
+require "./msgpack-schema/stream"
