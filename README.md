@@ -153,7 +153,7 @@ A record that does not match, or that contains an extension type, fails alone an
 ## Limitations
 
 - Extension types, timestamps included, are not supported.
-- msgpack allocates the length a string or binary claims before reading it, up to 4 GiB. Limit the size of untrusted input, and of the memory available to its reader.
+- There is no size limit: a value takes as much memory as the data received for it. Limit the size of untrusted input.
 
 ## Supported keywords
 
