@@ -1,5 +1,5 @@
 name: msgpack-schema
-version: 0.1.0
+version: 0.1.1
 
 description: Generates schemas from Crystal types and validates MessagePack values against them.
 
@@ -9,7 +9,7 @@ crystal: ">= 1.0.0, < 2.0.0"
 
 dependencies:
   msgpack:
-    github: crystal-community/msgpack-crystal
+    github: shpeckman/msgpack-crystal
     version: ~> 1.3.5
 
 development_dependencies:

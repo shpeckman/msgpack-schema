@@ -1,6 +1,6 @@
 # msgpack-schema
 
-Schemas for [MessagePack](https://github.com/crystal-community/msgpack-crystal) types in Crystal: generate them from your types, and validate packed data and streams against them.
+Schemas for [MessagePack](https://github.com/shpeckman/msgpack-crystal) types in Crystal: generate them from your types, and validate packed data and streams against them.
 
 MessagePack has no schema standard. Schemas here use the vocabulary of [JSON Schema 2020-12](https://json-schema.org/draft/2020-12) with two additions:
 
@@ -15,6 +15,14 @@ A schema is itself a MessagePack value (`MessagePack::Any`), so it can be packed
 dependencies:
   msgpack-schema:
     github: shpeckman/msgpack-schema
+```
+
+This uses [a fork](https://github.com/shpeckman/msgpack-crystal) of [msgpack-crystal](https://github.com/crystal-community/msgpack-crystal). If your project or another shard depends on the original, `shards install` reports ambiguous sources for `msgpack`. Select the fork in `shard.override.yml`:
+
+```yaml
+dependencies:
+  msgpack:
+    github: shpeckman/msgpack-crystal
 ```
 
 ## Usage
