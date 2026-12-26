@@ -153,7 +153,8 @@ A record that does not match, or that contains an extension type, fails alone an
 ## Limitations
 
 - Extension types, timestamps included, are not supported.
-- There is no size limit: a value takes as much memory as the data received for it. Limit the size of untrusted input.
+- There is no size limit, and decoded arrays and maps take several times the memory of their encoded form. Limit the size of untrusted input.
+- Values nested deeper than 512 levels are rejected as invalid MessagePack.
 
 ## Supported keywords
 
