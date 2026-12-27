@@ -1,0 +1,13 @@
+name: msgpack-schema-json-benchmark
+version: 0.1.0
+
+crystal: ">= 1.0.0, < 2.0.0"
+
+dependencies:
+  msgpack-schema:
+    path: ../..
+  json-schema:
+    path: ../../../json-schema
+  allocations_tracer:
+    github: OrelSokolov/allocations_tracer.cr
+    commit: f4f2188c5c8914846f77a38b85212644b4de5164
