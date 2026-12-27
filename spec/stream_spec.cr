@@ -39,6 +39,15 @@ describe "streams" do
     end
   end
 
+  it "continues after an extension nested inside a record" do
+    packed = Bytes[0x92] + EXT + 1.to_msgpack + 2.to_msgpack
+    records = [] of MessagePack::Schema::Record(MessagePack::Any)
+    validator({type: "integer"}).each_record(stream(packed)) { |record| records << record }
+    records.map(&.number).should eq([1, 2])
+    records.map(&.valid?).should eq([false, true])
+    records.last.value.try(&.raw).should eq(2)
+  end
+
   it "accepts an empty stream" do
     validator({type: "integer"}).valid_stream?(Bytes.empty).should be_true
   end

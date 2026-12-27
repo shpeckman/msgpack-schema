@@ -136,6 +136,10 @@ module MessagePack::Schema
     protected def initialize(@rule : Rule)
     end
 
+    protected def initialize
+      @rule = Rule.new("urn:msgpack-schema:typed")
+    end
+
     # Returns a validator for the standalone schema *schema*, in any form `Registry#add` takes.
     #
     # Raises `InvalidSchemaError` when *schema* is malformed or references other documents.
@@ -155,7 +159,12 @@ module MessagePack::Schema
     # MessagePack::Schema::Validator.new(Array(Int32)).valid?([1, 2].to_msgpack) # => true
     # ```
     def self.new(type : T.class, assert_formats : Bool = false) : Validator forall T
-      new(Schema.document(type), assert_formats)
+      return new(Schema.document(type), assert_formats) if assert_formats
+      {% if ([T] + T.ancestors).any? { |owner| owner != ::Object && owner.class.methods.any? { |method| method.name.stringify == "msgpack_schema" } } ||
+              T.instance_vars.any? { |ivar| (ann = ivar.annotation(::MessagePack::Field)) && (ann[:converter] || ann[:type]) } %}
+        return new(Schema.document(type), assert_formats)
+      {% end %}
+      TypedValidator(T).new
     end
 
     # Returns every failure of *value*; empty when *value* is valid.
@@ -167,7 +176,11 @@ module MessagePack::Schema
 
     # Returns `true` when *value* is valid.
     def valid?(value : Any) : Bool
-      @rule.check(value.raw, Path.new, nil, nil)
+      @rule.check(value.raw, Path::NONE, nil, nil)
+    end
+
+    protected def valid_unpacker(pull : MessagePack::Unpacker) : Bool
+      @rule.valid_pull(pull)
     end
   end
 
@@ -209,18 +222,24 @@ module MessagePack::Schema
 
   # Location in the instance as a stack of map keys and array indexes.
   private class Path
-    @keys = [] of Type
+    NONE = new(enabled: false)
+
+    @keys : Array(Type)?
+
+    def initialize(*, enabled : Bool = true)
+      @keys = enabled ? [] of Type : nil
+    end
 
     def push(key : Type) : Nil
-      @keys << key
+      @keys.try { |keys| keys << key }
     end
 
     def pop : Nil
-      @keys.pop
+      @keys.try &.pop
     end
 
     def to_s(io : IO) : Nil
-      @keys.each { |key| io << '/' << Schema.token(key) }
+      @keys.try &.each { |key| io << '/' << Schema.token(key) }
     end
   end
 
@@ -274,6 +293,14 @@ module MessagePack::Schema
   end
 
   # A compiled schema.
+  private struct UniqueValue
+    getter value : Type
+    getter? raw_string : Bool
+
+    def initialize(@value : Type, @raw_string : Bool)
+    end
+  end
+
   private class Rule
     @keywords = [] of Keyword
     @accept : Bool? = nil
@@ -344,6 +371,341 @@ module MessagePack::Schema
       ok
     end
 
+    # Validates and consumes one value without materializing containers when the rules allow it.
+    def valid_pull(pull : MessagePack::Unpacker) : Bool
+      if accept = @accept
+        skip_pull(pull)
+        return accept
+      elsif accept == false
+        skip_pull(pull)
+        return false
+      end
+
+      case pull.current_token
+      when Token::ArrayT
+        return check(pull.read, Path::NONE, nil, nil) unless streamable_array?
+        valid_array_pull(pull)
+      when Token::HashT
+        return check(pull.read, Path::NONE, nil, nil) unless streamable_object?
+        valid_object_pull(pull)
+      else
+        token = pull.current_token
+        if token.is_a?(Token::RawStringT)
+          result = valid_raw_string?(token.value)
+          unless result.nil?
+            pull.read_token
+            return result
+          end
+        end
+        check(pull.read, Path::NONE, nil, nil)
+      end
+    end
+
+    protected def valid_raw_string?(bytes : Bytes) : Bool?
+      return @accept unless @accept.nil?
+      ok = true
+      @keywords.each do |keyword|
+        valid = case keyword
+                when TypeKeyword
+                  keyword.valid_kind?(Kind::String)
+                when SizeKeyword
+                  keyword.valid_string_bytes?(bytes)
+                when EnumKeyword
+                  keyword.valid_raw_string?(bytes)
+                when ConstKeyword
+                  keyword.valid_raw_string?(bytes)
+                when RefKeyword
+                  keyword.rule.valid_raw_string?(bytes)
+                when CombinatorKeyword
+                  keyword.valid_raw_string?(bytes)
+                when NotKeyword
+                  keyword.valid_raw_string?(bytes)
+                when ConditionKeyword
+                  keyword.valid_raw_string?(bytes)
+                when PatternKeyword
+                  keyword.valid_raw_string?(bytes)
+                when PropertiesKeyword, RequiredKeyword, DependentRequiredKeyword, DependentSchemasKeyword,
+                     PropertyNamesKeyword, ItemsKeyword, ContainsKeyword, UniqueKeyword, RangeKeyword, IntegerFormatKeyword
+                  true
+                else
+                  return nil
+                end
+        return nil if valid.nil?
+        ok = false unless valid
+      end
+      ok
+    end
+
+    private def streamable_array? : Bool
+      return false if @unevaluated_items
+      items = refs = unique = 0
+      @keywords.each do |keyword|
+        case keyword
+        when TypeKeyword, SizeKeyword
+        when ItemsKeyword  then items += 1
+        when RefKeyword    then refs += 1
+        when UniqueKeyword then unique += 1
+        else                    return false
+        end
+      end
+      items + refs <= 1 && (refs == 0 || unique == 0)
+    end
+
+    private def streamable_object? : Bool
+      return false if @unevaluated_properties
+      structural = refs = 0
+      @keywords.each do |keyword|
+        case keyword
+        when TypeKeyword, SizeKeyword
+        when PropertiesKeyword
+          return false unless keyword.streamable?
+          structural += 1
+        when RequiredKeyword
+          return false unless keyword.streamable?
+          structural += 1
+        when PropertyNamesKeyword
+          structural += 1
+        when RefKeyword
+          refs += 1
+        else
+          return false
+        end
+      end
+      refs == 0 || (refs == 1 && structural == 0)
+    end
+
+    private def valid_array_pull(pull : MessagePack::Unpacker) : Bool
+      token = pull.current_token.as(Token::ArrayT)
+      ok = valid_container_header?(Kind::Array, SizeKeyword::Subject::Items, token.size.to_i64)
+      if rule = container_ref
+        return rule.valid_pull(pull) && ok
+      end
+
+      items = @keywords.find(&.is_a?(ItemsKeyword)).as(ItemsKeyword?)
+      unique = @keywords.find(&.is_a?(UniqueKeyword)).as(UniqueKeyword?)
+      if unique && token.size > UniqueKeyword::PAIRWISE_LIMIT
+        return check(pull.read, Path::NONE, nil, nil)
+      end
+
+      if unique
+        values = uninitialized UniqueValue[UniqueKeyword::PAIRWISE_LIMIT]
+        pull.read_token
+        pull.nest(token) do
+          token.size.times do |index|
+            value_token = pull.current_token
+            rule = items.try(&.rule(index.to_i))
+            if value_token.is_a?(Token::RawStringT)
+              raw = rule ? rule.valid_raw_string?(value_token.value) : true
+              unless raw.nil?
+                pull.read_token
+                values[index] = UniqueValue.new(value_token.value, true)
+                ok = false unless raw
+              else
+                value = pull.read
+                values[index] = UniqueValue.new(value, true)
+                ok = false if rule && !rule.check(value, Path::NONE, nil, nil)
+              end
+            else
+              value = pull.read
+              values[index] = UniqueValue.new(value, false)
+              ok = false if rule && !rule.check(value, Path::NONE, nil, nil)
+            end
+            index.times do |first|
+              ok = false if unique_equal?(values[first], values[index])
+            end
+          end
+        end
+        return ok
+      end
+
+      pull.read_token
+      pull.nest(token) do
+        token.size.times do |index|
+          if rule = items.try(&.rule(index.to_i))
+            ok = false unless rule.valid_pull(pull)
+          else
+            skip_pull(pull)
+          end
+        end
+      end
+      ok
+    end
+
+    private def unique_equal?(first : UniqueValue, second : UniqueValue) : Bool
+      if first.raw_string?
+        if second.raw_string?
+          first_bytes = first.value
+          second_bytes = second.value
+          case {first_bytes, second_bytes}
+          when {String, String}
+            first_bytes == second_bytes
+          when {String, Bytes}
+            first_bytes.to_slice == second_bytes
+          when {Bytes, String}
+            first_bytes == second_bytes.to_slice
+          when {Bytes, Bytes}
+            first_bytes == second_bytes
+          else
+            false
+          end
+        else
+          false
+        end
+      elsif second.raw_string?
+        false
+      else
+        first.value == second.value
+      end
+    end
+
+    private def valid_object_pull(pull : MessagePack::Unpacker) : Bool
+      token = pull.current_token.as(Token::HashT)
+      ok = valid_container_header?(Kind::Object, SizeKeyword::Subject::Properties, token.size.to_i64, check_size: false)
+      if rule = container_ref
+        return rule.valid_pull(pull) && ok
+      end
+
+      properties = @keywords.find(&.is_a?(PropertiesKeyword)).as(PropertiesKeyword?)
+      property_size = @keywords.any? { |keyword| keyword.is_a?(SizeKeyword) && keyword.property_size? }
+      additional_needs_values = properties.try(&.additional_rule).try(&.rejects_all?) == false
+      if (property_size || additional_needs_values) && token.size > 8
+        return check(pull.read, Path::NONE, nil, nil)
+      end
+      required = @keywords.find(&.is_a?(RequiredKeyword)).as(RequiredKeyword?)
+      property_names = @keywords.find(&.is_a?(PropertyNamesKeyword)).as(PropertyNamesKeyword?)
+      additional_keys = uninitialized UniqueValue[8]
+      additional_valid = uninitialized Bool[8]
+      additional_count = 0
+      size_keys = uninitialized UniqueValue[8]
+      property_count = 0
+      present = 0_u64
+      valid = 0_u64
+      required_seen = 0_u64
+
+      pull.read_token
+      pull.nest(token) do
+        token.size.times do
+          key_token = pull.current_token
+          raw_string = key_token.is_a?(Token::RawStringT)
+          key = key_token.is_a?(Token::RawStringT) ? (pull.read_token; key_token.value) : pull.read
+          if property_names
+            if raw_string
+              valid_name = property_names.valid_raw_string?(key.as(Bytes))
+              if valid_name.nil?
+                key = String.new(key.as(Bytes))
+                raw_string = false
+                ok = false unless property_names.valid_key?(key)
+              else
+                ok = false unless valid_name
+              end
+            else
+              ok = false unless property_names.valid_key?(key)
+            end
+          end
+          if property_size
+            candidate = UniqueValue.new(key, key_token.is_a?(Token::RawStringT))
+            key_index = 0
+            while key_index < property_count && !unique_equal?(size_keys[key_index], candidate)
+              key_index += 1
+            end
+            if key_index == property_count
+              size_keys[key_index] = candidate
+              property_count += 1
+            end
+          end
+          if required && (index = raw_string ? required.index_string_bytes(key.as(Bytes)) : required.index(key))
+            required_seen |= 1_u64 << index
+          end
+
+          found = properties && (raw_string ? properties.stream_string_bytes(key.as(Bytes)) : properties.stream_property(key))
+          if found
+            index, rule = found
+            bit = 1_u64 << index
+            present |= bit
+            if rule.valid_pull(pull)
+              valid |= bit
+            else
+              valid &= ~bit
+            end
+          elsif properties && (additional = properties.additional_rule)
+            if additional.rejects_all?
+              skip_pull(pull)
+              ok = false
+            else
+              additional_index = 0
+              candidate = UniqueValue.new(key, key_token.is_a?(Token::RawStringT))
+              while additional_index < additional_count && !unique_equal?(additional_keys[additional_index], candidate)
+                additional_index += 1
+              end
+              if additional_index == additional_count
+                additional_keys[additional_index] = candidate
+                additional_count += 1
+              end
+              additional_valid[additional_index] = additional.valid_pull(pull)
+            end
+          else
+            skip_pull(pull)
+          end
+        end
+      end
+
+      additional_count.times do |index|
+        ok = false unless additional_valid[index]
+      end
+      if property_size
+        ok = false unless valid_property_size?(property_count.to_i64)
+      end
+      ok && present == valid && (!required || required_seen == required.full_mask)
+    end
+
+    private def valid_property_size?(size : Int64) : Bool
+      @keywords.each do |keyword|
+        if keyword.is_a?(SizeKeyword) && keyword.property_size?
+          return false unless keyword.valid_size?(SizeKeyword::Subject::Properties, size)
+        end
+      end
+      true
+    end
+
+    private def valid_container_header?(kind : Kind, subject : SizeKeyword::Subject, size : Int64, check_size = true) : Bool
+      @keywords.each do |keyword|
+        case keyword
+        when TypeKeyword
+          return false unless keyword.valid_kind?(kind)
+        when SizeKeyword
+          return false if check_size && !keyword.valid_size?(subject, size)
+        end
+      end
+      true
+    end
+
+    private def container_ref : Rule?
+      found = nil
+      @keywords.each do |keyword|
+        case keyword
+        when TypeKeyword, SizeKeyword
+        when RefKeyword
+          return nil if found
+          found = keyword.rule
+        else
+          return nil
+        end
+      end
+      found
+    end
+
+    private def skip_pull(pull : MessagePack::Unpacker) : Nil
+      token = pull.read_token
+      case token
+      when Token::ArrayT
+        pull.nest(token) { token.size.times { skip_pull(pull) } }
+      when Token::HashT
+        pull.nest(token) { token.size.times { skip_pull(pull); skip_pull(pull) } }
+      when Token::ExtT
+        pull.unexpected_token(token)
+      end
+    end
+
     private def check_unevaluated(rule : Rule, keyword : String, label : String, key : Type, item : Type, path : Path, errors : Array(Error)?, seen : Set(Type)) : Bool
       return true if seen.includes?(key)
       path.push(key)
@@ -355,6 +717,23 @@ module MessagePack::Schema
       end
       path.pop
       good
+    end
+  end
+
+  class ::Regex
+    # Matches a borrowed UTF-8 byte slice without constructing a String.
+    # :nodoc:
+    def matches_bytes?(bytes : Bytes) : Bool
+      match_data = Regex::PCRE2.current_match_data.value
+      count = LibPCRE2.match(@re, bytes.to_unsafe, bytes.bytesize, 0,
+        pcre2_match_options(Regex::MatchOptions::None), match_data, PCRE2.match_context)
+      return true if count >= 0
+
+      error = LibPCRE2::Error.new(count)
+      return false if error.nomatch? || error.utf8_validity?
+      message = PCRE2.get_error_message(error)
+      raise ArgumentError.new("Regex match error: #{message}") if error.badutfoffset?
+      raise Regex::Error.new("Regex match error: #{message}")
     end
   end
 
@@ -557,6 +936,10 @@ module MessagePack::Schema
       return true if @kinds.includes?(Kind.of(value))
       fail(path, errors, "type", "Expected #{@names}")
     end
+
+    def valid_kind?(kind : Kind) : Bool
+      @kinds.includes?(kind)
+    end
   end
 
   private class EnumKeyword < Keyword
@@ -569,6 +952,10 @@ module MessagePack::Schema
       return true if @index.includes?(value)
       fail(path, errors, "enum", "Expected one of #{@values.join(", ", &.inspect)}")
     end
+
+    def valid_raw_string?(bytes : Bytes) : Bool
+      @values.any? { |value| value.is_a?(String) && value.to_slice == bytes }
+    end
   end
 
   private class ConstKeyword < Keyword
@@ -580,11 +967,49 @@ module MessagePack::Schema
       return true if value == @value
       fail(path, errors, "const", "Expected #{@value.inspect}")
     end
+
+    def valid_raw_string?(bytes : Bytes) : Bool
+      value = @value
+      value.is_a?(String) && value.to_slice == bytes
+    end
   end
 
   private class PropertiesKeyword < Keyword
+    @string_properties : Hash(String, Rule)
+    @stream_indexes : Hash(Type, Int32)
+
     def initialize(location : String, @properties : Hash(Type, Rule), @patterns : Array({Regex, Rule}), @additional : Rule?)
       super(location)
+      @string_properties = @properties.compact_map do |key, rule|
+        {key, rule} if key.is_a?(String)
+      end.to_h
+      @stream_rules = @properties.values
+      @stream_indexes = @properties.each_with_index.to_h { |(key, _), index| {key, index} }
+    end
+
+    def streamable? : Bool
+      @patterns.empty? && @properties.size <= 64
+    end
+
+    def stream_property(key : Type) : {Int32, Rule}?
+      if index = @stream_indexes[key]?
+        {index, @stream_rules[index]}
+      end
+    end
+
+    def stream_string_bytes(key : Bytes) : {Int32, Rule}?
+      @properties.each_with_index do |(name, rule), index|
+        return {index, rule} if name.is_a?(String) && name.to_slice == key
+      end
+      nil
+    end
+
+    def additional_rule : Rule?
+      @additional
+    end
+
+    def additional_rejects? : Bool
+      !!@additional.try(&.rejects_all?)
     end
 
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
@@ -592,7 +1017,8 @@ module MessagePack::Schema
       ok = true
       value.each do |key, item|
         matched = false
-        if rule = @properties[key]?
+        rule = key.is_a?(String) ? @string_properties[key]? : @properties[key]?
+        if rule
           matched = true
           ok = false unless child(rule, item, key, path, errors)
         end
@@ -627,6 +1053,8 @@ module MessagePack::Schema
   private class RequiredKeyword < Keyword
     def initialize(location : String, @names : Array(Type))
       super(location)
+      @stream_names = [] of Type
+      @names.each { |name| @stream_names << name unless @stream_names.includes?(name) }
     end
 
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
@@ -639,6 +1067,25 @@ module MessagePack::Schema
       end
       ok
     end
+
+    def streamable? : Bool
+      @stream_names.size <= 64
+    end
+
+    def index(key : Type) : Int32?
+      @stream_names.index(key)
+    end
+
+    def index_string_bytes(key : Bytes) : Int32?
+      @stream_names.each_with_index do |name, index|
+        return index if name.is_a?(String) && name.to_slice == key
+      end
+      nil
+    end
+
+    def full_mask : UInt64
+      @stream_names.size == 64 ? UInt64::MAX : (1_u64 << @stream_names.size) - 1
+    end
   end
 
   private class DependentRequiredKeyword < Keyword
@@ -648,8 +1095,13 @@ module MessagePack::Schema
 
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
       return true unless value.is_a?(Hash) && value.has_key?(@key)
-      missing = @names.reject { |name| value.has_key?(name) }
-      return true if missing.empty?
+      missing = nil
+      @names.each do |name|
+        next if value.has_key?(name)
+        return false unless errors
+        (missing ||= [] of Type) << name
+      end
+      return true unless missing
       fail(path, errors, "dependentRequired", "Property #{@key.inspect} requires #{missing.join(", ", &.inspect)}")
     end
   end
@@ -672,14 +1124,22 @@ module MessagePack::Schema
 
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
       return true unless value.is_a?(Hash)
-      bad = [] of Type
+      bad = nil
       value.each_key do |key|
         next if @rule.check(key, path, nil, nil)
         return false unless errors
-        bad << key
+        (bad ||= [] of Type) << key
       end
-      return true if bad.empty?
+      return true unless bad
       fail(path, errors, "propertyNames", "Invalid property name #{bad.join(", ", &.inspect)}")
+    end
+
+    def valid_key?(key : Type) : Bool
+      @rule.check(key, Path::NONE, nil, nil)
+    end
+
+    def valid_raw_string?(bytes : Bytes) : Bool?
+      @rule.valid_raw_string?(bytes)
     end
   end
 
@@ -714,6 +1174,23 @@ module MessagePack::Schema
       end
       true
     end
+
+    def valid_size?(subject : Subject, size : Int64) : Bool
+      return true unless @subject == subject
+      return false if (min = @min) && size < min
+      return false if (max = @max) && size > max
+      true
+    end
+
+    def property_size? : Bool
+      @subject == Subject::Properties
+    end
+
+    def valid_string_bytes?(bytes : Bytes) : Bool?
+      return true unless @subject == Subject::Length
+      return nil unless bytes.all? { |byte| byte < 0x80 }
+      valid_size?(Subject::Length, bytes.size.to_i64)
+    end
   end
 
   private class ItemsKeyword < Keyword
@@ -732,6 +1209,10 @@ module MessagePack::Schema
         ok = false
       end
       ok
+    end
+
+    def rule(index : Int32) : Rule?
+      @prefix[index]? || @rest
     end
   end
 
@@ -757,14 +1238,29 @@ module MessagePack::Schema
   end
 
   private class UniqueKeyword < Keyword
+    PAIRWISE_LIMIT = 16
+
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
       return true unless value.is_a?(Array)
+      return pairwise(value, path, errors) if value.size <= PAIRWISE_LIMIT
+
       positions = Hash(Type, Int32).new(initial_capacity: value.size)
       value.each_with_index do |item, index|
         if first = positions[item]?
           return fail(path, errors, "uniqueItems", "Items #{first} and #{index} are equal")
         end
         positions[item] = index
+      end
+      true
+    end
+
+    private def pairwise(value : Array(Type), path : Path, errors : Array(Error)?) : Bool
+      value.each_with_index do |item, index|
+        index.times do |first|
+          if value[first] == item
+            return fail(path, errors, "uniqueItems", "Items #{first} and #{index} are equal")
+          end
+        end
       end
       true
     end
@@ -813,6 +1309,10 @@ module MessagePack::Schema
       # MessagePack does not guarantee UTF-8, which a regex needs.
       return true if value.valid_encoding? && @regex.matches?(value)
       fail(path, errors, "pattern", "Expected to match #{@regex.source.inspect}")
+    end
+
+    def valid_raw_string?(bytes : Bytes) : Bool
+      @regex.matches_bytes?(bytes)
     end
   end
 
@@ -908,6 +1408,8 @@ module MessagePack::Schema
   end
 
   private class RefKeyword < Keyword
+    getter rule : Rule
+
     def initialize(location : String, @rule : Rule)
       super(location)
     end
@@ -924,6 +1426,34 @@ module MessagePack::Schema
 
     def check(value : Type, path : Path, errors : Array(Error)?, seen : Set(Type)?) : Bool
       @name == "allOf" ? all_of(value, path, errors, seen) : some_of(value, path, errors, seen)
+    end
+
+    def valid_raw_string?(bytes : Bytes) : Bool?
+      case @name
+      when "allOf"
+        @rules.each do |rule|
+          valid = rule.valid_raw_string?(bytes)
+          return nil if valid.nil?
+          return false unless valid
+        end
+        true
+      when "anyOf"
+        @rules.each do |rule|
+          valid = rule.valid_raw_string?(bytes)
+          return nil if valid.nil?
+          return true if valid
+        end
+        false
+      else
+        passed = 0
+        @rules.each do |rule|
+          valid = rule.valid_raw_string?(bytes)
+          return nil if valid.nil?
+          passed += 1 if valid
+          return false if passed > 1
+        end
+        passed == 1
+      end
     end
 
     private def all_of(value, path, errors, seen) : Bool
@@ -1001,6 +1531,11 @@ module MessagePack::Schema
       return true unless @rule.check(value, path, nil, nil)
       fail(path, errors, "not", "Must not match the excluded schema")
     end
+
+    def valid_raw_string?(bytes : Bytes) : Bool?
+      valid = @rule.valid_raw_string?(bytes)
+      valid.nil? ? nil : !valid
+    end
   end
 
   private class ConditionKeyword < Keyword
@@ -1018,6 +1553,13 @@ module MessagePack::Schema
       end
       seen.concat(branch) if ok && seen && branch
       ok
+    end
+
+    def valid_raw_string?(bytes : Bytes) : Bool?
+      condition = @if.valid_raw_string?(bytes)
+      return nil if condition.nil?
+      rule = condition ? @then : @else
+      rule ? rule.valid_raw_string?(bytes) : true
     end
   end
 end

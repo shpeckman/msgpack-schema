@@ -89,8 +89,7 @@ module MessagePack::Schema
 
     # Returns `true` when *packed* is exactly one MessagePack value and that value is valid.
     def valid?(packed : Bytes) : Bool
-      value = decode(packed)
-      value.is_a?(Any) && valid?(value)
+      decode_valid(packed)
     end
 
     # Yields the outcome of every record in the concatenated MessagePack values of *source*,
@@ -108,9 +107,9 @@ module MessagePack::Schema
     # end
     # ```
     def each_record(source : IO | Bytes, & : Record(Any) ->) : Nil
-      each_node(source) do |node, number|
-        value, errors = check_node(node)
-        yield Record(Any).new(number, value, errors)
+      each_value(source) do |value, number|
+        decoded, errors = check(value)
+        yield Record(Any).new(number, decoded, errors)
       end
     end
 
@@ -154,11 +153,7 @@ module MessagePack::Schema
     #
     # Reading stops at the first failing record.
     def valid_stream?(source : IO | Bytes) : Bool
-      each_node(source) do |node, _|
-        value = unpack(node)
-        return false unless value.is_a?(Any) && valid?(value)
-      end
-      true
+      valid_values(source)
     end
 
     # Returns the single value in *packed* and its errors.
@@ -167,11 +162,37 @@ module MessagePack::Schema
     end
 
     private def decode(packed : Bytes) : Any | Error
-      io = IO::Memory.new(packed)
-      node = read_node(io) || return parse_error("Empty input")
-      value = unpack(node)
-      return parse_error("Unexpected data after the value at byte #{io.pos}") if value.is_a?(Any) && io.pos < packed.size
+      unpacker = BytesUnpacker.new(packed)
+      raw = read_value(unpacker) || return parse_error("Empty input")
+      value = raw.is_a?(Token::ExtT) ? parse_error("Extension type #{raw.type_id} is not supported") : raw
+      return parse_error("Unexpected data after the value at byte #{unpacker.pos}") if value.is_a?(Any) && unpacker.pos < packed.size
       value
+    end
+
+    private def decode_valid(packed : Bytes) : Bool
+      unpacker = BytesUnpacker.new(packed, raw_strings: true)
+      unpacker.current_token
+      valid_unpacker(unpacker) && unpacker.pos == packed.size
+    rescue MessagePack::EofError | IO::EOFError | UnpackError | ArgumentError | OverflowError
+      false
+    end
+
+    private def valid_values(source : IO | Bytes) : Bool
+      unpacker = source.is_a?(Bytes) ? BytesUnpacker.new(source, raw_strings: true) : IOUnpacker.new(source)
+      valid_values(unpacker)
+    end
+
+    private def valid_values(unpacker : MessagePack::Unpacker) : Bool
+      loop do
+        begin
+          unpacker.current_token
+        rescue MessagePack::EofError
+          return true
+        end
+        return false unless valid_unpacker(unpacker)
+      end
+    rescue MessagePack::EofError | IO::EOFError | UnpackError | ArgumentError | OverflowError
+      false
     end
 
     private def check_node(node : MessagePack::Node | Error) : {Any?, Array(Error)}
@@ -191,20 +212,90 @@ module MessagePack::Schema
       Any.new(node.to_unpacker.read)
     end
 
-    private def each_node(source : IO | Bytes, & : Union(MessagePack::Node, Error), Int64 ->) : Nil
-      io = source.is_a?(Bytes) ? IO::Memory.new(source) : source
+    private def each_value(source : IO | Bytes, & : Union(Any, Error), Int64 ->) : Nil
       number = 0_i64
-      while node = read_node(io)
-        number += 1
-        yield node, number
-        break if node.is_a?(Error)
+      if source.is_a?(Bytes)
+        unpacker = BytesUnpacker.new(source)
+        offset = 0
+        while offset < source.size
+          unpacker.reset(source[offset..])
+          raw = read_value(unpacker)
+          offset += unpacker.pos
+          next unless raw
+          number += 1
+          value = raw.is_a?(Token::ExtT) ? parse_error("Extension type #{raw.type_id} is not supported") : raw
+          yield value, number
+          break if value.is_a?(Error) && !raw.is_a?(Token::ExtT)
+        end
+      else
+        while raw = read_value(source)
+          number += 1
+          value = raw.is_a?(Token::ExtT) ? parse_error("Extension type #{raw.type_id} is not supported") : raw
+          yield value, number
+          break if value.is_a?(Error) && !raw.is_a?(Token::ExtT)
+        end
+      end
+    end
+
+    # Reads and materializes the next value, or returns `nil` at the end of *io*.
+    private def read_value(io : IO) : Union(Any, Error, Token::ExtT)?
+      read_value(IOUnpacker.new(io))
+    end
+
+    private def read_value(unpacker : MessagePack::Unpacker) : Union(Any, Error, Token::ExtT)?
+      begin
+        begin
+          unpacker.current_token
+        rescue MessagePack::EofError
+          return
+        end
+        Any.new(unpacker.read)
+      rescue MessagePack::EofError | IO::EOFError
+        parse_error("Unexpected end of input")
+      rescue ex : MessagePack::ExtensionError
+        ex.token
+      rescue ex : MessagePack::TypeCastError
+        token = unpacker.current_token
+        if token.is_a?(Token::ExtT)
+          token
+        else
+          parse_error("Invalid MessagePack: #{ex.message}")
+        end
+      rescue ex : UnpackError | ArgumentError | OverflowError
+        parse_error("Invalid MessagePack: #{ex.message}")
+      end
+    end
+
+    private def each_node(source : IO | Bytes, & : Union(MessagePack::Node, Error), Int64 ->) : Nil
+      number = 0_i64
+      if source.is_a?(Bytes)
+        unpacker = BytesUnpacker.new(source)
+        offset = 0
+        while offset < source.size
+          unpacker.reset(source[offset..])
+          node = read_node(unpacker)
+          offset += unpacker.pos
+          next unless node
+          number += 1
+          yield node, number
+          break if node.is_a?(Error)
+        end
+      else
+        while node = read_node(source)
+          number += 1
+          yield node, number
+          break if node.is_a?(Error)
+        end
       end
     end
 
     # Reads the tokens of the next value, or returns `nil` at the end of *io*.
     private def read_node(io : IO) : Union(MessagePack::Node, Error)?
+      read_node(IOUnpacker.new(io))
+    end
+
+    private def read_node(unpacker : MessagePack::Unpacker) : Union(MessagePack::Node, Error)?
       # One unpacker per value: it reads no further than the value, and counts bytes in an `Int32`.
-      unpacker = IOUnpacker.new(io)
       begin
         unpacker.current_token
       rescue MessagePack::EofError
